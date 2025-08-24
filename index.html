@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Cinematic Hacking Terminal (Simulated)</title>
+<style>
+  :root{
+    --bg:#000;
+    --fg:#00e676;
+    --fg-dim:#1bb954;
+    --accent:#10b981;
+    --warn:#f59e0b;
+    --err:#ef4444;
+  }
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.5 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,"Liberation Mono","Courier New",monospace;overflow:hidden}
+  /* Matrix rain canvas fills screen */
+  #matrix{position:fixed;inset:0;z-index:0;background:#000}
+
+  /* Terminal shell */
+  .wrap{position:relative;z-index:1;height:100%;padding:20px;box-sizing:border-box}
+  .screen{height:100%;border-radius:16px;padding:18px 16px 36px;background:radial-gradient(1200px 400px at 50% -20%, rgba(16,185,129,.10), transparent 60%), #000;box-shadow:0 0 0 1px rgba(16,185,129,.15), inset 0 0 32px rgba(16,185,129,.12), 0 30px 80px rgba(0,0,0,.8);position:relative;overflow:auto}
+  .screen::after{content:"";position:absolute;inset:0;background-image:linear-gradient(rgba(255,255,255,.04) 1px, transparent 1px);background-size:100% 3px;pointer-events:none;mix-blend-mode:overlay}
+  .toolbar{position:absolute;top:8px;right:12px;font-size:12px;color:var(--fg-dim);opacity:.95}
+  .toolbar button{background:transparent;border:1px solid var(--fg-dim);color:var(--fg);padding:4px 10px;margin-left:6px;border-radius:10px;cursor:pointer}
+  .toolbar button:active{transform:translateY(1px)}
+  .out{white-space:pre-wrap}
+  .line{display:block}
+  .prompt{color:var(--accent)}
+  .dim{color:var(--fg-dim)}
+  .warn{color:var(--warn)}
+  .err{color:var(--err)}
+  .cursor{display:inline-block;width:9px;height:1.2em;vertical-align:-0.2em;background:var(--fg);animation:blink 1s step-end infinite}
+  @keyframes blink{50%{opacity:0}}
+  .status{position:absolute;bottom:8px;left:16px;font-size:12px;color:var(--fg-dim);opacity:.9}
+  .bar{display:inline-block;width:28ch;border:1px solid var(--fg-dim);padding:1px;margin:2px 0}
+  .fill{display:block;height:10px;background:var(--fg)}
+</style>
+</head>
+<body>
+  <canvas id="matrix"></canvas>
+  <div class="wrap">
+    <div class="screen" id="screen" tabindex="0" aria-label="terminal window">
+      <div class="toolbar">
+        <span id="mode" class="dim">speed 1×</span>
+        <button id="toggleSound" title="S">🔊 sound</button>
+        <button id="speedBtn" title="F">⏩ faster</button>
+        <button id="pauseBtn" title="Space">⏯︎ pause</button>
+        <button id="loopBtn" title="L">🔁 loop off</button>
+        <button id="restartBtn" title="R">↻ restart</button>
+      </div>
+      <div id="out" class="out" role="log" aria-live="polite"></div>
+      <div class="status dim">Enter/click: start • S: sound • F: speed • Space: pause • L: loop • R: restart</div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // ===== Matrix rain background =====
+  const mat = document.getElementById('matrix');
+  const mctx = mat.getContext('2d');
+  const glyphs = 'アカサタナハマヤラワ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  let cols, drops, W, H;
+  function size(){ W = mat.width = innerWidth; H = mat.height = innerHeight; cols = Math.floor(W/14); drops = Array(cols).fill(0); }
+  addEventListener('resize', size); size();
+  function rain(){
+    mctx.fillStyle = 'rgba(0,0,0,0.08)';
+    mctx.fillRect(0,0,W,H);
+    mctx.fillStyle = '#0f0';
+    mctx.font = '14px monospace';
+    for (let i=0;i<drops.length;i++){
+      const ch = glyphs[Math.floor(Math.random()*glyphs.length)];
+      mctx.fillText(ch, i*14, drops[i]*14);
+      if (drops[i]*14 > H && Math.random() > 0.975) drops[i]=0; drops[i]++;
+    }
+    requestAnimationFrame(rain);
+  }
+  rain();
+
+  // ===== Terminal logic =====
+  const out = document.getElementById('out');
+  const screen = document.getElementById('screen');
+  const mode = document.getElementById('mode');
+  const speedBtn = document.getElementById('speedBtn');
+  const pauseBtn = document.getElementById('pauseBtn');
+  const toggleSoundBtn = document.getElementById('toggleSound');
+  const loopBtn = document.getElementById('loopBtn');
+  const restartBtn = document.getElementById('restartBtn');
+
+  // Audio click via Web Audio API
+  let audioEnabled = false; let ctx;
+  function clickSound(){
+    if (!audioEnabled) return;
+    if (!ctx) ctx = new (window.AudioContext||window.webkitAudioContext)();
+    const o = ctx.createOscillator(); const g = ctx.createGain();
+    o.type = 'square'; o.frequency.value = 420 + Math.random()*60; g.gain.value = 0.03;
+    o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.02);
+  }
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const now = () => new Date().toISOString().replace('T',' ').split('.')[0];
+  let speed = 1; let paused = false; let loop = false; let running = false;
+  function setSpeed(v){ speed = v; mode.textContent = `speed ${speed}×`; }
+  function scrollToBottom(){ screen.scrollTop = screen.scrollHeight; }
+
+  function line(html=''){
+    const div = document.createElement('div');
+    div.className = 'line'; div.innerHTML = html; out.appendChild(div); scrollToBottom(); return div;
+  }
+  function prompt(){
+    const host='alpha'; const user='root'; const path='/ops';
+    const l = line(`<span class="prompt">${user}@${host}</span>:<span class="dim">${path}</span>$ `);
+    const c = document.createElement('span'); c.className='cursor'; l.appendChild(c); return l;
+  }
+  async function type(l, txt){
+    const c = l.querySelector('.cursor');
+    for (const ch of txt){ while(paused) await sleep(50); clickSound(); c.before(ch); await sleep((10+Math.random()*26)/speed); }
+  }
+  async function echo(arr, d=60){ for (const t of arr){ while(paused) await sleep(50); const l=line(); l.textContent=t; await sleep(d/speed); } }
+  function progress(label){
+    const w = line(''); const t=document.createElement('span'); t.textContent=label+' ';
+    const b=document.createElement('span'); b.className='bar'; const f=document.createElement('span'); f.className='fill'; b.appendChild(f); w.append(t,b);
+    return async (ms=1500)=>{ const st=performance.now(); while(true){ while(paused) await sleep(50); const p=Math.min(1,(performance.now()-st)/(ms/speed)); f.style.width = Math.round(p*100)+'%'; if(p>=1) break; await sleep(16);} };
+  }
+
+  const sections = [
+    // Basic recon
+    async()=>{const l=prompt(); await type(l,'whoami'); l.querySelector('.cursor').remove(); await echo(['root'],200);},
+    async()=>{const l=prompt(); await type(l,'date'); l.querySelector('.cursor').remove(); await echo([now()+' UTC'],200);},
+    async()=>{const l=prompt(); await type(l,'ip a | grep inet'); l.querySelector('.cursor').remove(); await echo(['inet 10.0.3.42/24 brd 10.0.3.255 scope global eth0','inet 172.17.0.1/16 scope global docker0'],140);},
+
+    // Port scan
+    async()=>{const l=prompt(); await type(l,'nmap -Pn -p- 10.0.3.1'); l.querySelector('.cursor').remove(); const p=progress('scanning'); await p(1600); await echo(['22/tcp open  ssh','80/tcp open  http','5432/tcp open postgresql'],160);},
+
+    // SSH attempts
+    async()=>{const l=prompt(); await type(l,'ssh root@10.0.3.1'); l.querySelector('.cursor').remove(); await echo(["root@10.0.3.1's password: ********","Permission denied, please try again.","root@10.0.3.1's password: ********","Access granted. Last login: "+now()],220);},
+
+    // Live logs
+    async()=>{const l=prompt(); await type(l,'tail -f /var/log/auth.log | head -n 4'); l.querySelector('.cursor').remove(); await echo([now()+" sshd[2142]: Accepted password for root from 10.0.3.42",now()+" sudo:   root : TTY=pts/0 ; PWD=/root ; USER=root ; COMMAND=/usr/bin/vim /etc/hosts",now()+" systemd[1]: Started postgresql.service",now()+" kernel: audit: type=1105 msg=audit("+Date.now()+"): pid=2142 uid=0 exe=\"/usr/sbin/sshd\""],120);},
+
+    // Odd binary output
+    async()=>{const l=prompt(); await type(l,'hexdump -C /dev/urandom | head -n 2'); l.querySelector('.cursor').remove(); await echo(['00000000  6f a4 2b 1f 9c 88 73 d4  3a 56 01 99 7e 42 10 0a  |o.+...s.:V..~B..|','00000010  4f 1b 6a 90 28 9f 2e 33  c0 10 ff 00 73 00 1a 2b  |O.j.(..3....s..+|'],110);},
+
+    // Fake exploit and warnings
+    async()=>{const l=prompt(); await type(l,'./exploit --target 10.0.3.1 --module privesc'); l.querySelector('.cursor').remove(); const p=progress('exploiting'); await p(1800); line('<span class="warn">[WARN]</span> kernel ASLR detected, bypassing...'); await sleep(400/speed); line('<span class="warn">[WARN]</span> ptrace hardening active, attempting fallback...'); await sleep(500/speed); line('<span class="err">[ERROR]</span> segmentation fault (core dumped)'); await sleep(600/speed); line('<span class="dim">retrying with ROP chain...</span>'); await sleep(500/speed); line('<span class="dim">bypass successful.</span>');},
+
+    // Data exfil with progress
+    async()=>{const l=prompt(); await type(l,'scp -r /var/lib/postgresql/data dump@10.0.3.42:/vault'); l.querySelector('.cursor').remove(); const p=progress('transferring'); await p(2200); await echo(['transfer complete (42.7 MB/s)'],240);},
+
+    // Metrics
+    async()=>{const l=prompt(); await type(l,'curl -s http://10.0.3.1/metrics | head -n 3'); l.querySelector('.cursor').remove(); await echo(['# HELP app_requests_total Total HTTP requests','# TYPE app_requests_total counter','app_requests_total{status="200",method="GET"} 4217'],160);},
+
+    // Finish
+    async()=>{const l=prompt(); await type(l,'echo DONE && logout'); l.querySelector('.cursor').remove(); await echo(['DONE','Connection to 10.0.3.1 closed.'],260); const p=progress('closing'); await p(900); line('<span class="dim">Session terminated.</span>');}
+  ];
+
+  async function run(){
+    if (running) return; running = true; out.innerHTML=''; line('<span class="dim">[SIM]</span> initializing display driver...'); await sleep(400/speed);
+    for (const step of sections) { await step(); }
+    running = false; if (loop) { await sleep(1000); run(); }
+  }
+
+  // Controls
+  speedBtn.addEventListener('click',()=>setSpeed(speed===1?2:speed===2?4:1));
+  toggleSoundBtn.addEventListener('click',()=>{ audioEnabled=!audioEnabled; toggleSoundBtn.textContent = audioEnabled? '🔈 sound on':'🔊 sound'; });
+  pauseBtn.addEventListener('click',()=>{ paused=!paused; pauseBtn.textContent = paused? '▶︎ resume':'⏯︎ pause'; });
+  loopBtn.addEventListener('click',()=>{ loop=!loop; loopBtn.textContent = loop? '🔁 loop on':'🔁 loop off'; });
+  restartBtn.addEventListener('click',()=>{ if(!running) run(); });
+
+  screen.addEventListener('click',()=>{ if(!running) run(); });
+  screen.addEventListener('keydown',(e)=>{
+    if(e.key==='Enter' && !running) run();
+    if(e.key.toLowerCase()==='f') setSpeed(speed===1?2:speed===2?4:1);
+    if(e.key.toLowerCase()==='s'){ audioEnabled=!audioEnabled; toggleSoundBtn.textContent = audioEnabled? '🔈 sound on':'🔊 sound'; }
+    if(e.key===' '){ e.preventDefault(); paused=!paused; pauseBtn.textContent = paused? '▶︎ resume':'⏯︎ pause'; }
+    if(e.key.toLowerCase()==='l'){ loop=!loop; loopBtn.textContent = loop? '🔁 loop on':'🔁 loop off'; }
+    if(e.key.toLowerCase()==='r' && !running) run();
+  });
+
+  screen.focus();
+})();
+</script>
+</body>
+</html>
